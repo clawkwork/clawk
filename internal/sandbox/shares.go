@@ -30,6 +30,12 @@ var workspaceClaudeMDTmpl string
 var workspaceClaudeMD = template.Must(template.New("workspace_claudemd").
 	Parse(workspaceClaudeMDTmpl))
 
+//go:embed guest_gitconfig.tmpl
+var guestGitConfigTmpl string
+
+var guestGitConfig = template.Must(template.New("guest_gitconfig").
+	Parse(guestGitConfigTmpl))
+
 // HostShare is a host directory shared into every sandbox. Tag must be unique
 // across all shares on one VM (vz uses it as the virtio-fs mount identifier).
 // GuestPath is where the guest mounts the share inside.
@@ -596,40 +602,29 @@ func buildGuestGitConfig() ([]byte, bool) {
 func renderGuestGitConfig(get func(key string) string, agentForwarded bool) []byte {
 	value := func(key string) string { return strings.TrimSpace(get(key)) }
 
-	var signingKey string
+	data := struct {
+		Name, Email           string
+		SigningKey            string // "" when the guest can't sign
+		SignCommits, SignTags bool
+	}{
+		Name:  value("user.name"),
+		Email: value("user.email"),
+	}
 	if agentForwarded && strings.EqualFold(value("gpg.format"), "ssh") {
-		signingKey = guestSSHSigningKey(value("user.signingkey"))
+		data.SigningKey = guestSSHSigningKey(value("user.signingkey"))
 	}
-
-	// [user] is only emitted if the host gave us something to put in it —
-	// an empty [user] block is nonsensical.
-	var user []string
-	if name := value("user.name"); name != "" {
-		user = append(user, "\tname = "+name)
-	}
-	if email := value("user.email"); email != "" {
-		user = append(user, "\temail = "+email)
-	}
-	if signingKey != "" {
-		user = append(user, "\tsigningkey = "+signingKey)
-	}
-
-	var out strings.Builder
-	if len(user) > 0 {
-		fmt.Fprintf(&out, "[user]\n%s\n\n", strings.Join(user, "\n"))
-	}
-	if signingKey != "" {
-		out.WriteString("[gpg]\n\tformat = ssh\n\n")
+	if data.SigningKey != "" {
 		// Mirror the host's choice rather than forcing signing on: the
 		// key alone already makes an explicit `git commit -S` work.
-		for _, section := range []string{"commit", "tag"} {
-			if gitConfigTrue(value(section + ".gpgsign")) {
-				fmt.Fprintf(&out, "[%s]\n\tgpgsign = true\n\n", section)
-			}
-		}
+		data.SignCommits = gitConfigTrue(value("commit.gpgsign"))
+		data.SignTags = gitConfigTrue(value("tag.gpgsign"))
 	}
-	out.WriteString("[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n")
-	return []byte(out.String())
+
+	var buf bytes.Buffer
+	// Pre-parsed embedded template: see WorkspaceDocFile for why the
+	// Execute error is ignored.
+	_ = guestGitConfig.Execute(&buf, data)
+	return buf.Bytes()
 }
 
 // sshKeyTypeRE matches an ssh public key type ("ssh-ed25519",

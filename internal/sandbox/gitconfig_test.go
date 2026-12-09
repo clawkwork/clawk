@@ -67,6 +67,33 @@ func TestGuestGitConfigSigningMirrorsTagAndKeyPrefix(t *testing.T) {
 	require.Empty(t, gitConfigGet(t, blob, "commit.gpgsign"))
 }
 
+// The exact bytes, because template whitespace trimming is easy to get
+// subtly wrong: sections separated by one blank line, tab-indented keys,
+// no leading or trailing blank lines.
+func TestGuestGitConfigLayout(t *testing.T) {
+	full := renderGuestGitConfig(fakeGitConfig(map[string]string{
+		"user.name":       "Ada",
+		"user.email":      "ada@example.com",
+		"gpg.format":      "ssh",
+		"user.signingkey": "ssh-ed25519 " + testPubKeyBlob,
+		"commit.gpgsign":  "true",
+		"tag.gpgsign":     "true",
+	}), true)
+	require.Equal(t, "[user]\n\tname = Ada\n\temail = ada@example.com\n\tsigningkey = key::ssh-ed25519 "+testPubKeyBlob+"\n\n"+
+		"[gpg]\n\tformat = ssh\n\n"+
+		"[commit]\n\tgpgsign = true\n\n"+
+		"[tag]\n\tgpgsign = true\n\n"+
+		"[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n", string(full))
+
+	emailOnly := renderGuestGitConfig(fakeGitConfig(map[string]string{"user.email": "ada@example.com"}), true)
+	require.Equal(t, "[user]\n\temail = ada@example.com\n\n"+
+		"[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n", string(emailOnly))
+
+	// No host identity at all: no empty [user] block.
+	bare := renderGuestGitConfig(fakeGitConfig(nil), true)
+	require.Equal(t, "[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n", string(bare))
+}
+
 // A .pub path means the host signs through its agent too, so the key is
 // inlined (the host path doesn't exist in the guest). The comment field
 // is dropped: it is free text and has no business in a config value.

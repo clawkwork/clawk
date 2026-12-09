@@ -1,0 +1,35 @@
+{{- /*
+The sandbox's ~/.gitconfig. Deliberately minimal — see buildGuestGitConfig
+for why the host's file isn't copied. Every value is resolved and validated
+in Go; SigningKey is empty unless the guest can actually sign.
+*/ -}}
+{{if or .Name .Email .SigningKey -}}
+[user]
+{{- with .Name}}
+	name = {{.}}
+{{- end}}
+{{- with .Email}}
+	email = {{.}}
+{{- end}}
+{{- with .SigningKey}}
+	signingkey = {{.}}
+{{- end}}
+
+{{end -}}
+{{if .SigningKey -}}
+[gpg]
+	format = ssh
+
+{{end -}}
+{{if .SignCommits -}}
+[commit]
+	gpgsign = true
+
+{{end -}}
+{{if .SignTags -}}
+[tag]
+	gpgsign = true
+
+{{end -}}
+[url "git@github.com:"]
+	insteadOf = https://github.com/
