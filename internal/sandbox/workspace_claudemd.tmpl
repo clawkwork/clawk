@@ -84,6 +84,9 @@ to see every blocked connection by hostname.
 ## Git and SSH
 
 - Git identity is the user's host identity (`git config user.name/email` copied).
+- If the user signs commits with an SSH key on the host, that carries over:
+  commits are signed through the forwarded agent, so the key never enters the
+  VM. Leave it on — don't pass `--no-gpg-sign`.
 - GitHub HTTPS URLs are rewritten to `git@github.com:` — pushes go through
   the user's SSH agent (1Password, ssh-agent, etc.) forwarded from the host.
   You never need HTTPS credentials.

@@ -7,6 +7,18 @@ tagged.
 
 ## Unreleased
 
+### Fixed
+
+- **Commits made in a sandbox are signed when the host signs with an ssh key.**
+  The guest `~/.gitconfig` carried only `user.name`/`user.email`, so a host
+  with `gpg.format = ssh` and `commit.gpgsign = true` got unsigned commits from
+  its sandboxes. The signing setup now carries over (macOS, where the ssh-agent
+  is forwarded): `user.signingkey` as a literal public key, or a `.pub` path
+  that is read and inlined. Signing goes through the forwarded agent, so no
+  private key enters the VM. A private-key path, GPG and X.509 signing are not
+  carried over — the guest couldn't sign with them. Existing sandboxes pick
+  it up on their next boot.
+
 ## v0.4.0
 
 ### Added

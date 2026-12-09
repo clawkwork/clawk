@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"text/template"
 
@@ -538,9 +541,10 @@ func DefaultHostFiles(clawkRootDir string) []HostFile {
 		out = append(out, OAuthTokenEnvFile(token))
 	}
 
-	// ~/.gitconfig — copies the user's git identity and rewrites HTTPS
-	// github URLs to SSH so commits/pushes inside the VM use the
-	// forwarded SSH agent instead of prompting for HTTPS credentials.
+	// ~/.gitconfig — copies the user's git identity and ssh commit-signing
+	// setup, and rewrites HTTPS github URLs to SSH, so commits/pushes
+	// inside the VM use the forwarded SSH agent instead of prompting for
+	// HTTPS credentials (or going out unsigned).
 	if blob, ok := buildGuestGitConfig(); ok {
 		out = append(out, HostFile{
 			Content:   blob,
@@ -570,6 +574,8 @@ func DefaultHostFiles(clawkRootDir string) []HostFile {
 //
 //   - [user] section copied from host `git config --global user.{name,email}`
 //     so commits are attributed to you, not "agent@<hostname>".
+//   - ssh commit signing (gpg.format, user.signingkey, {commit,tag}.gpgsign)
+//     when the host signs through its ssh-agent — see guestSSHSigningKey.
 //   - [url] rewrite so any `https://github.com/...` remote is transparently
 //     pushed over ssh — required because the sandbox forwards your SSH
 //     agent (working) but has no browser/Keychain for HTTPS auth.
@@ -579,25 +585,123 @@ func DefaultHostFiles(clawkRootDir string) []HostFile {
 // in the VM (security on macOS, keychain backends), and aliases that can
 // shell out to host tools. A minimal synthesized file is safer.
 func buildGuestGitConfig() ([]byte, bool) {
-	name := strings.TrimSpace(gitConfigValue("user.name"))
-	email := strings.TrimSpace(gitConfigValue("user.email"))
+	// The host ssh-agent is only forwarded into the guest on macOS (vz);
+	// without it nothing in the guest can sign.
+	return renderGuestGitConfig(gitConfigValue, runtime.GOOS == "darwin"), true
+}
 
-	// [user] is only emitted if we got at least one of name/email from
-	// the host — a [user] block with both fields missing is nonsensical.
-	var userSection string
-	switch {
-	case name != "" && email != "":
-		userSection = fmt.Sprintf("[user]\n\tname = %s\n\temail = %s\n\n", name, email)
-	case name != "":
-		userSection = fmt.Sprintf("[user]\n\tname = %s\n\n", name)
-	case email != "":
-		userSection = fmt.Sprintf("[user]\n\temail = %s\n\n", email)
+// renderGuestGitConfig is buildGuestGitConfig with its inputs injected:
+// get reads one host git config key ("" when unset), agentForwarded says
+// whether the guest can reach the host's ssh-agent.
+func renderGuestGitConfig(get func(key string) string, agentForwarded bool) []byte {
+	value := func(key string) string { return strings.TrimSpace(get(key)) }
+
+	var signingKey string
+	if agentForwarded && strings.EqualFold(value("gpg.format"), "ssh") {
+		signingKey = guestSSHSigningKey(value("user.signingkey"))
 	}
 
-	out := userSection + `[url "git@github.com:"]
-	insteadOf = https://github.com/
-`
-	return []byte(out), true
+	// [user] is only emitted if the host gave us something to put in it —
+	// an empty [user] block is nonsensical.
+	var user []string
+	if name := value("user.name"); name != "" {
+		user = append(user, "\tname = "+name)
+	}
+	if email := value("user.email"); email != "" {
+		user = append(user, "\temail = "+email)
+	}
+	if signingKey != "" {
+		user = append(user, "\tsigningkey = "+signingKey)
+	}
+
+	var out strings.Builder
+	if len(user) > 0 {
+		fmt.Fprintf(&out, "[user]\n%s\n\n", strings.Join(user, "\n"))
+	}
+	if signingKey != "" {
+		out.WriteString("[gpg]\n\tformat = ssh\n\n")
+		// Mirror the host's choice rather than forcing signing on: the
+		// key alone already makes an explicit `git commit -S` work.
+		for _, section := range []string{"commit", "tag"} {
+			if gitConfigTrue(value(section + ".gpgsign")) {
+				fmt.Fprintf(&out, "[%s]\n\tgpgsign = true\n\n", section)
+			}
+		}
+	}
+	out.WriteString("[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n")
+	return []byte(out.String())
+}
+
+// sshKeyTypeRE matches an ssh public key type ("ssh-ed25519",
+// "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com", ...).
+var sshKeyTypeRE = regexp.MustCompile(`^(ssh|ecdsa|sk)-[a-z0-9@.-]+$`)
+
+// guestSSHSigningKey turns the host's user.signingkey into a value that
+// works inside the guest, or "" when the guest couldn't sign with it.
+//
+// The guest holds no private keys: it signs through the forwarded host
+// ssh-agent, which git does when user.signingkey is a *public* key. So
+// only the two host setups that already sign through the agent carry over:
+//
+//   - a literal public key ("ssh-ed25519 AAAA..." or "key::...") — the
+//     1Password setup;
+//   - a path to a .pub file, which is read and inlined, since the host
+//     path doesn't exist in the guest.
+//
+// A private-key path is skipped: the host signs from disk there, and the
+// agent may well not hold that key. Enabling commit.gpgsign in a guest
+// that can't sign would make every commit fail, which is worse than an
+// unsigned one.
+//
+// The result is always "key::<type> <base64>": the comment field is
+// dropped (free text has no business in a config value) and both
+// remaining fields are validated, so the value needs no quoting.
+func guestSSHSigningKey(hostValue string) string {
+	var key string
+	switch {
+	case hostValue == "":
+		return ""
+	case strings.HasPrefix(hostValue, "key::"):
+		key = strings.TrimPrefix(hostValue, "key::")
+	case strings.HasPrefix(hostValue, "ssh-"):
+		// git's deprecated spelling of a literal key.
+		key = hostValue
+	case strings.HasSuffix(hostValue, ".pub"):
+		path := hostValue
+		if rest, ok := strings.CutPrefix(path, "~/"); ok {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return ""
+			}
+			path = filepath.Join(home, rest)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return ""
+		}
+		key, _, _ = strings.Cut(strings.TrimSpace(string(data)), "\n")
+	default:
+		return ""
+	}
+
+	fields := strings.Fields(key)
+	if len(fields) < 2 || !sshKeyTypeRE.MatchString(fields[0]) {
+		return ""
+	}
+	if _, err := base64.StdEncoding.DecodeString(fields[1]); err != nil {
+		return ""
+	}
+	return "key::" + fields[0] + " " + fields[1]
+}
+
+// gitConfigTrue reports whether v is one of git's spellings of a true
+// boolean config value.
+func gitConfigTrue(v string) bool {
+	switch strings.ToLower(v) {
+	case "true", "yes", "on", "1":
+		return true
+	}
+	return false
 }
 
 // sandboxForcedClaudeSettings are the keys clawk enforces on every
